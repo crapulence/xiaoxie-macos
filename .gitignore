@@ -1,0 +1,15 @@
+/build/
+/DerivedData/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+.env
+.env.*
+*.local
+*.log
+*.p12
+*.pem
+*.key
+*.mobileprovision
+*.zip
+*.dmg
