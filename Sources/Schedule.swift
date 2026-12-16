@@ -84,7 +84,15 @@ enum Schedule {
         return results
     }
 
-    static func queue(_ reminders: [Reminder], after now: Date, limit: Int = 60,
+    // Same-time reminders are kept together; only the first uses a system slot.
+    static func nextBatch(_ reminders: [Reminder], after now: Date,
+                          calendar cal: Calendar = localCalendar()) -> [Occurrence] {
+        let next = reminders.compactMap { upcoming($0, after: now, limit: 1, calendar: cal).first }
+        guard let soonest = next.map(\.fire).min() else { return [] }
+        return next.filter { $0.fire == soonest }.sorted { $0.key < $1.key }
+    }
+
+    static func queue(_ reminders: [Reminder], after now: Date, limit: Int = 16,
                       calendar: Calendar = localCalendar()) -> [Occurrence] {
         guard limit > 0 else { return [] }
         let candidates: [Occurrence] = reminders.flatMap { item in

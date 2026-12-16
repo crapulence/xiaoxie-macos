@@ -42,9 +42,19 @@ struct Tests {
         check(Schedule.queue([Reminder(message: "不响", enabled: false), Reminder(message: "没有周几", weekdays: [])],
                              after: d(2026,12,14), calendar: cal).isEmpty, "关闭或非法提醒不排程")
         let queue = Schedule.queue(fixtures, after: d(2026,12,14), calendar: cal)
-        check(queue.count == 60 && Set(queue.map(\.key)).count == 60, "排程数量受限且编号唯一")
+        check(queue.count == 16 && Set(queue.map(\.key)).count == 16, "排程数量受限且编号唯一")
         check((try? JSONDecoder().decode([Reminder].self, from: JSONEncoder().encode(fixtures))) == fixtures, "保存和重读包含星期、提前量与启用状态")
         check(Schedule.queue(fixtures, after: d(2026,12,14), limit: 0, calendar: cal).isEmpty, "零排程上限返回空列表")
+        let firstBatch = Schedule.nextBatch(fixtures, after: d(2026,12,14,7), calendar: cal)
+        let firstFire = d(2026,12,14,8,6)
+        check(firstBatch.count == 1 && firstBatch.first?.fire == firstFire, "只选择最近触发的提醒")
+        let nextBatch = Schedule.nextBatch(fixtures, after: firstFire, calendar: cal)
+        check(nextBatch.count == 1 && nextBatch.first?.fire == d(2026,12,14,9,25), "触发后滚动到下一条")
+        let simultaneous = Reminder(message: "同时", hour: 8, minute: 6)
+        let tied = Schedule.nextBatch(fixtures + [simultaneous], after: d(2026,12,14,7), calendar: cal)
+        check(tied.count == 2 && tied.allSatisfy { $0.fire == firstFire } &&
+              tied.map(\.key) == tied.map(\.key).sorted(), "同一时刻提醒不遗漏且顺序稳定")
+        check(Schedule.nextBatch([], after: firstFire, calendar: cal).isEmpty, "无提醒时不占用系统排程")
         print("\(n) tests passed")
     }
 }

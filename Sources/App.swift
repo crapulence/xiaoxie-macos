@@ -2,13 +2,8 @@ import AppKit
 import SwiftUI
 import UserNotifications
 import ServiceManagement
-import OSLog
-
-private let notificationLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "local.xiaoxie.reminder", category: "Notifications")
 
 private enum ReminderNotification {
-    static let artworkID = "weekday-reminder-icon"
-
     static func trigger(for date: Date) -> UNCalendarNotificationTrigger {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -18,35 +13,13 @@ private enum ReminderNotification {
         return UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
     }
 
-    // Pass a temporary copy: Notification Center may move the attachment during add().
-    // A failed thumbnail must never prevent a reminder from being scheduled.
-    static func schedule(id: String, title: String, body: String, trigger: UNNotificationTrigger,
+    static func schedule(id: String, title: String, body: String, trigger: UNNotificationTrigger?,
                          center: UNUserNotificationCenter) async throws {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
-        let files = FileManager.default
-        let temp = files.temporaryDirectory.appendingPathComponent("WeekdayReminder-" + UUID().uuidString + ".png")
-        defer { try? files.removeItem(at: temp) }
-        if let source = Bundle.main.url(forResource: "NotificationIcon", withExtension: "png") {
-            do {
-                try files.copyItem(at: source, to: temp)
-                let icon = try UNNotificationAttachment(identifier: artworkID, url: temp)
-                content.attachments = [icon]
-            } catch {
-                notificationLog.warning("Could not prepare the notification icon.")
-            }
-        }
-
-        do {
-            try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
-        } catch {
-            guard !content.attachments.isEmpty else { throw error }
-            notificationLog.warning("Retrying notification without its optional icon.")
-            content.attachments = []
-            try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
-        }
+        try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
     }
 }
 
@@ -55,7 +28,6 @@ final class ReminderStore: ObservableObject {
     @Published private(set) var entries: [Reminder]
     @Published private(set) var authorization = UNAuthorizationStatus.notDetermined
     @Published private(set) var queued = 0
-    @Published private(set) var lastQueued: Date?
     @Published private(set) var next: Date?
     @Published private(set) var login = SMAppService.Status.notRegistered
     @Published private(set) var notice = ""
@@ -66,6 +38,8 @@ final class ReminderStore: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var revision = 0
     private var saveAllowed = true
+    private var rolloverTask: Task<Void, Never>?
+    private var rolloverAt: Date?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -123,58 +97,78 @@ final class ReminderStore: ObservableObject {
         login = SMAppService.mainApp.status
         authorization = await center.notificationSettings().authorizationStatus
         let now = Date()
-        let calendar = Schedule.localCalendar()
-        let plan = Schedule.queue(entries, after: now, calendar: calendar)
-        next = plan.first?.fire
+        let batch = Schedule.nextBatch(entries, after: now)
         guard permitted, saveAllowed else {
+            rolloverTask?.cancel()
+            rolloverTask = nil
+            rolloverAt = nil
+            next = batch.first?.fire
             queued = 0
-            lastQueued = nil
             return
         }
 
-        let pending = await center.pendingNotificationRequests()
-        let old = Dictionary(uniqueKeysWithValues: pending.filter { $0.identifier.hasPrefix("reminder.") }
-            .map { ($0.identifier, $0) })
-        let wanted = Set(plan.map(\.key))
-        // Do not pull a request already due out from under Notification Center
-        // during a background refresh. Disabled/deleted rule ids still cancel it.
-        let activeRuleIDs = Set(entries.filter { $0.enabled }.map { $0.id.uuidString })
-        let stale = old.values.filter { request in
-            guard !wanted.contains(request.identifier) else { return false }
-            if let unix = request.identifier.split(separator: ".").last.flatMap({ TimeInterval($0) }),
-               (now.timeIntervalSince1970 - 90...now.timeIntervalSince1970).contains(unix),
-               let rule = request.identifier.split(separator: ".").dropFirst().first,
-               activeRuleIDs.contains(String(rule)) { return false }
-            return true
-        }.map(\.identifier)
-        if !stale.isEmpty { center.removePendingNotificationRequests(withIdentifiers: stale) }
-        var count = 0
-        var latest: Date?
-        var failure: String?
-        for occurrence in plan {
-            let item = occurrence.reminder
-            let title = item.message
-            let body = item.lead > 0 ? "预定 \(item.clock) · 提前 \(item.lead) 分钟" : item.repeatLabel
-            if let existing = old[occurrence.key], existing.content.title == title, existing.content.body == body,
-               existing.content.attachments.contains(where: { $0.identifier == ReminderNotification.artworkID })
-                    || occurrence.fire.timeIntervalSinceNow < 10 {
-                count += 1
-                latest = occurrence.fire
-                continue
-            }
-            let trigger = ReminderNotification.trigger(for: occurrence.fire)
-            guard occurrence.fire > Date(), let triggerDate = trigger.nextTriggerDate(),
-                  abs(triggerDate.timeIntervalSince(occurrence.fire)) < 1 else { continue }
-            do {
-                try await ReminderNotification.schedule(id: occurrence.key, title: title, body: body,
-                                                        trigger: trigger, center: center)
-                count += 1
-                latest = occurrence.fire
-            } catch { failure = error.localizedDescription }
+        // Let a due rollover finish instead of cancelling it during activation.
+        if let due = rolloverAt, (0...2).contains(now.timeIntervalSince(due)) { return }
+
+        let first = batch.first
+        let pending = await center.pendingNotificationRequests().filter { $0.identifier.hasPrefix("reminder.") }
+        let existing = pending.first { $0.identifier == first?.key }
+        let reusable = existing.map { request in
+            guard let first else { return false }
+            return request.content.title == first.reminder.message
+                && request.content.body == notificationBody(for: first.reminder)
+                && request.content.attachments.isEmpty
+        } ?? false
+        let stale = pending.filter { !reusable || $0.identifier != first?.key }
+        if !stale.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: stale.map(\.identifier))
         }
-        queued = count
-        lastQueued = latest
-        if let failure { notice = "部分通知未排程：\(failure)" }
+        if let first, !reusable, first.fire.timeIntervalSinceNow > 1 {
+            let trigger = ReminderNotification.trigger(for: first.fire)
+            if let date = trigger.nextTriggerDate(), abs(date.timeIntervalSince(first.fire)) < 1 {
+                try? await ReminderNotification.schedule(id: first.key, title: first.reminder.message,
+                                                         body: notificationBody(for: first.reminder),
+                                                         trigger: trigger, center: center)
+            }
+        }
+        let confirmed = await center.pendingNotificationRequests()
+        let armedKey = first.flatMap { entry in confirmed.contains { $0.identifier == entry.key } ? entry.key : nil }
+        queued = armedKey == nil ? 0 : 1
+        next = first?.fire
+        let queueNotice = "系统未保留排程，小歇运行时会按时发送"
+        if first != nil && armedKey == nil { notice = queueNotice }
+        else if notice == queueNotice { notice = "" }
+
+        rolloverTask?.cancel()
+        rolloverTask = nil
+        rolloverAt = first?.fire
+        guard let first else { return }
+        rolloverTask = Task { [weak self] in
+            let delay = max(0, first.fire.timeIntervalSinceNow + 0.5)
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.rolloverAt = nil
+                    self.rolloverTask = nil
+                    self.refresh()
+                }
+            }
+            guard Date().timeIntervalSince(first.fire) < 15 else { return }
+            let delivered = Set(await self.center.deliveredNotifications().map { $0.request.identifier })
+            for entry in batch where entry.key != armedKey && !delivered.contains(entry.key) {
+                guard !Task.isCancelled, self.entries.contains(entry.reminder) else { continue }
+                do {
+                    try await ReminderNotification.schedule(id: entry.key, title: entry.reminder.message,
+                                                             body: self.notificationBody(for: entry.reminder),
+                                                             trigger: nil, center: self.center)
+                } catch { self.notice = "系统未能显示一条提醒" }
+            }
+        }
+    }
+
+    private func notificationBody(for item: Reminder) -> String {
+        item.lead > 0 ? "预定 \(item.clock) · 提前 \(item.lead) 分钟" : item.repeatLabel
     }
 
     func requestNotifications() {

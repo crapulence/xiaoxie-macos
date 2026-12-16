@@ -19,7 +19,6 @@ for size in 16 32 128 256 512; do
     /usr/bin/sips -z "$pixels" "$pixels" Assets/AppIcon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 /usr/bin/iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/AppIcon.icns"
-/usr/bin/sips -z 128 128 Assets/AppIcon.png --out "$bundle/Contents/Resources/NotificationIcon.png" >/dev/null
 cp Info.plist "$bundle/Contents/Info.plist"
 xcrun --sdk macosx swiftc -swift-version 5 -sdk "$sdk" -target "$arch-apple-macos13.0" -O \
     Sources/Schedule.swift Sources/App.swift -o "$bundle/Contents/MacOS/Xiaoxie"
