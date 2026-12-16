@@ -395,7 +395,7 @@ struct EditorView: View {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private let store = ReminderStore()
     private var status: NSStatusItem?
     private var window: NSWindow?
@@ -461,6 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 565),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             w.title = "小歇"
+            w.delegate = self
             w.collectionBehavior = [.managed, .fullScreenNone, .fullScreenDisallowsTiling]
             w.level = .normal
             w.isReleasedWhenClosed = false
@@ -471,8 +472,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             w.center()
             window = w
         }
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         if let window { bringToDesktop(window) }
         store.refresh()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        NSApp.setActivationPolicy(.accessory)
     }
 
     private func showSettings() {
@@ -512,6 +519,23 @@ struct Launch {
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        let mainMenu = NSMenu()
+        // AppKit reserves the first main-menu item for the application menu.
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu(title: "小歇")
+        mainMenu.addItem(appItem)
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "编辑")
+        for (title, selector, key) in [("剪切", #selector(NSText.cut(_:)), "x"),
+                                       ("复制", #selector(NSText.copy(_:)), "c"),
+                                       ("粘贴", #selector(NSText.paste(_:)), "v"),
+                                       ("全选", #selector(NSText.selectAll(_:)), "a")] {
+            // Leaving target nil routes the command to the focused text field.
+            edit.addItem(withTitle: title, action: selector, keyEquivalent: key)
+        }
+        editItem.submenu = edit
+        mainMenu.addItem(editItem)
+        app.mainMenu = mainMenu
         let delegate = AppDelegate()
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
