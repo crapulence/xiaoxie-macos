@@ -406,10 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
-        if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let image = NSImage(contentsOf: icon) {
-            NSApp.applicationIconImage = image
-        }
+        // Use the bundle icon; assigning a runtime Dock icon can duplicate notification artwork.
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.status = status
         status.button?.image = NSImage(systemSymbolName: "bell", accessibilityDescription: "小歇")
